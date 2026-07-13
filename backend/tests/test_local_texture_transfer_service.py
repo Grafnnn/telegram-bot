@@ -124,6 +124,61 @@ def test_local_texture_transfer_preserves_original_luminance_variation_inside_ma
     assert abs(int(light_fold) - int(dark_fold)) >= 12
 
 
+def test_local_texture_transfer_applies_saturation_and_reports_clamped_controls(tmp_path: Path) -> None:
+    source, fabric, mask = _paths(tmp_path)
+
+    desaturated = transfer_fabric_texture_locally(
+        original_image_path=source,
+        fabric_reference_path=fabric,
+        mask_image_path=mask,
+        min_coverage_percent=1.0,
+        max_coverage_percent=80.0,
+        saturation_strength=0.0,
+        shadow_strength=4.0,
+        shading_blur_radius=20.0,
+    )
+    saturated = transfer_fabric_texture_locally(
+        original_image_path=source,
+        fabric_reference_path=fabric,
+        mask_image_path=mask,
+        min_coverage_percent=1.0,
+        max_coverage_percent=80.0,
+        saturation_strength=2.0,
+    )
+
+    desaturated_path = tmp_path / "desaturated.png"
+    saturated_path = tmp_path / "saturated.png"
+    desaturated_path.write_bytes(desaturated.image_bytes)
+    saturated_path.write_bytes(saturated.image_bytes)
+    with Image.open(desaturated_path) as gray_image, Image.open(saturated_path) as color_image:
+        gray_pixel = gray_image.convert("RGB").getpixel((80, 120))
+        color_pixel = color_image.convert("RGB").getpixel((80, 120))
+
+    assert max(gray_pixel) - min(gray_pixel) <= 2
+    assert max(color_pixel) - min(color_pixel) >= 20
+    assert desaturated.metadata.saturation_strength == 0.0
+    assert desaturated.metadata.shadow_strength == 1.0
+    assert desaturated.metadata.shading_blur_radius == 8.0
+
+
+def test_local_texture_transfer_anchors_pattern_to_editable_garment_bounds(tmp_path: Path) -> None:
+    source, fabric, mask = _paths(tmp_path)
+
+    result = transfer_fabric_texture_locally(
+        original_image_path=source,
+        fabric_reference_path=fabric,
+        mask_image_path=mask,
+        min_coverage_percent=1.0,
+        max_coverage_percent=80.0,
+        texture_scale=64,
+    )
+
+    left, top, right, bottom = result.metadata.editable_bounds
+    expected_anchor = (left + ((right - left) - 64) // 2, top + ((bottom - top) - 64) // 2)
+    assert result.metadata.texture_anchor == expected_anchor
+    assert result.metadata.local_transfer_version == "local_texture_transfer_v2"
+
+
 def test_local_texture_transfer_rejects_mask_size_mismatch(tmp_path: Path) -> None:
     source, fabric, _mask = _paths(tmp_path)
     bad_mask = tmp_path / "bad-mask.png"
