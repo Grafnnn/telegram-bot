@@ -58,10 +58,12 @@ result.
 
 `local_texture_transfer` is a deterministic provider-free strategy for the same
 full-photo and mask inputs. It tiles the selected fabric reference only through
-the transparent clothing mask, transfers the original garment luminance so
-folds, shadows, and broad lighting remain visible, feathers the inside edge of
-the mask, and leaves hard protected pixels outside the mask unchanged. It calls
-no OpenAI/provider endpoint and records `provider_called=false` /
+the transparent clothing mask, centers the pattern relative to the detected
+garment bounds, keeps fabric chroma and pattern detail, and blends in the
+original garment luminance so folds, shadows, and broad lighting remain
+visible. Saturation controls are applied before compositing, the inside edge is
+feathered, and hard protected pixels outside the mask remain byte-for-byte
+unchanged. It calls no OpenAI/provider endpoint and records `provider_called=false` /
 `provider_attempts=0` in debug metadata.
 
 This local strategy is intentionally narrower than a full AI edit. It does not

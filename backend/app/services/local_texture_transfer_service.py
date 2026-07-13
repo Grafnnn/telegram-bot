@@ -6,10 +6,10 @@ from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 
-from PIL import Image, ImageChops, ImageFilter, ImageStat, UnidentifiedImageError
+from PIL import Image, ImageChops, ImageEnhance, ImageFilter, ImageStat, UnidentifiedImageError
 
 
-LOCAL_TEXTURE_TRANSFER_VERSION = "local_texture_transfer_v1"
+LOCAL_TEXTURE_TRANSFER_VERSION = "local_texture_transfer_v2"
 
 
 @dataclass(frozen=True)
@@ -24,9 +24,11 @@ class LocalTextureTransferMetadata:
     hard_mask_coverage_percent: float
     editable_bounds: tuple[int, int, int, int]
     tile_size: int
+    texture_anchor: tuple[int, int]
     feather_radius: int
     shadow_strength: float
     saturation_strength: float
+    shading_blur_radius: float
     blend_mode: str
     outside_mask_mean_delta: float
     outside_mask_changed_pixel_percent: float
@@ -41,9 +43,11 @@ class LocalTextureTransferMetadata:
             "hard_mask_coverage_percent": self.hard_mask_coverage_percent,
             "editable_bounds": list(self.editable_bounds),
             "tile_size": self.tile_size,
+            "texture_anchor": list(self.texture_anchor),
             "feather_radius": self.feather_radius,
             "shadow_strength": self.shadow_strength,
             "saturation_strength": self.saturation_strength,
+            "shading_blur_radius": self.shading_blur_radius,
             "blend_mode": self.blend_mode,
             "outside_mask_mean_delta": self.outside_mask_mean_delta,
             "outside_mask_changed_pixel_percent": self.outside_mask_changed_pixel_percent,
@@ -105,13 +109,25 @@ def _default_tile_size(bounds: tuple[int, int, int, int]) -> int:
     return max(96, min(384, max(garment_width, garment_height) // 2))
 
 
-def _tile_fabric(fabric: Image.Image, canvas_size: tuple[int, int], tile_size: int) -> Image.Image:
+def _tile_fabric(
+    fabric: Image.Image,
+    canvas_size: tuple[int, int],
+    tile_size: int,
+    editable_bounds: tuple[int, int, int, int],
+    saturation_strength: float,
+) -> tuple[Image.Image, tuple[int, int]]:
     tile = _center_square(fabric).resize((tile_size, tile_size), Image.Resampling.LANCZOS)
+    tile = ImageEnhance.Color(tile).enhance(saturation_strength)
     canvas = Image.new("RGB", canvas_size)
-    for y in range(0, canvas.height, tile_size):
-        for x in range(0, canvas.width, tile_size):
+    left, top, right, bottom = editable_bounds
+    anchor_x = left + ((right - left) - tile_size) // 2
+    anchor_y = top + ((bottom - top) - tile_size) // 2
+    start_x = anchor_x % tile_size - tile_size
+    start_y = anchor_y % tile_size - tile_size
+    for y in range(start_y, canvas.height, tile_size):
+        for x in range(start_x, canvas.width, tile_size):
             canvas.paste(tile, (x, y))
-    return canvas
+    return canvas, (anchor_x, anchor_y)
 
 
 def _apply_original_shading(
@@ -120,21 +136,17 @@ def _apply_original_shading(
     fabric_canvas: Image.Image,
     editable_mask: Image.Image,
     shadow_strength: float,
+    shading_blur_radius: float,
 ) -> Image.Image:
-    luminance = original.convert("L").filter(ImageFilter.GaussianBlur(radius=2))
-    stat = ImageStat.Stat(luminance, mask=editable_mask)
-    mean_luminance = stat.mean[0] if stat.count[0] else 128.0
-    mean_luminance = max(1.0, mean_luminance)
-    strength = max(0.0, min(1.5, shadow_strength))
-
-    def shade_point(value: int) -> int:
-        ratio = value / mean_luminance
-        shade = 255 * (1.0 - strength + strength * ratio)
-        return max(0, min(255, int(round(shade))))
-
-    shade = luminance.point(shade_point, mode="L")
-    shade_rgb = Image.merge("RGB", (shade, shade, shade))
-    return ImageChops.multiply(fabric_canvas, shade_rgb)
+    del editable_mask  # The caller composites the shaded fabric through the validated hard mask.
+    original_luminance = original.convert("L").filter(
+        ImageFilter.GaussianBlur(radius=max(0.0, shading_blur_radius))
+    )
+    fabric_ycbcr = fabric_canvas.convert("YCbCr")
+    fabric_luminance, fabric_cb, fabric_cr = fabric_ycbcr.split()
+    strength = max(0.0, min(1.0, shadow_strength))
+    target_luminance = Image.blend(fabric_luminance, original_luminance, strength)
+    return Image.merge("YCbCr", (target_luminance, fabric_cb, fabric_cr)).convert("RGB")
 
 
 def _soft_mask_inside_hard_mask(editable_mask: Image.Image, feather_radius: int) -> Image.Image:
@@ -174,9 +186,10 @@ def transfer_fabric_texture_locally(
     max_coverage_percent: float,
     texture_scale: int | None = None,
     feather_radius: int = 4,
-    shadow_strength: float = 0.85,
+    shadow_strength: float = 0.78,
     saturation_strength: float = 1.0,
-    blend_mode: str = "fabric_rgb_with_original_luminance",
+    shading_blur_radius: float = 1.25,
+    blend_mode: str = "fabric_chroma_with_blended_original_luminance",
 ) -> LocalTextureTransferResult:
     """Retexture only transparent mask pixels without calling a provider."""
 
@@ -199,12 +212,22 @@ def transfer_fabric_texture_locally(
 
     tile_size = texture_scale or _default_tile_size(bounds)
     tile_size = max(32, min(768, int(tile_size)))
-    fabric_canvas = _tile_fabric(fabric, original.size, tile_size)
+    applied_saturation_strength = max(0.0, min(2.0, float(saturation_strength)))
+    applied_shadow_strength = max(0.0, min(1.0, float(shadow_strength)))
+    applied_shading_blur_radius = max(0.0, min(8.0, float(shading_blur_radius)))
+    fabric_canvas, texture_anchor = _tile_fabric(
+        fabric,
+        original.size,
+        tile_size,
+        bounds,
+        applied_saturation_strength,
+    )
     shaded_fabric = _apply_original_shading(
         original=original,
         fabric_canvas=fabric_canvas,
         editable_mask=hard_mask,
-        shadow_strength=shadow_strength,
+        shadow_strength=applied_shadow_strength,
+        shading_blur_radius=applied_shading_blur_radius,
     )
     soft_mask = _soft_mask_inside_hard_mask(hard_mask, max(0, int(feather_radius)))
     candidate = Image.composite(shaded_fabric, original, soft_mask)
@@ -221,9 +244,11 @@ def transfer_fabric_texture_locally(
         hard_mask_coverage_percent=coverage,
         editable_bounds=bounds,
         tile_size=tile_size,
+        texture_anchor=texture_anchor,
         feather_radius=max(0, int(feather_radius)),
-        shadow_strength=shadow_strength,
-        saturation_strength=saturation_strength,
+        shadow_strength=applied_shadow_strength,
+        saturation_strength=applied_saturation_strength,
+        shading_blur_radius=applied_shading_blur_radius,
         blend_mode=blend_mode,
         outside_mask_mean_delta=outside_mean_delta,
         outside_mask_changed_pixel_percent=outside_changed_percent,
