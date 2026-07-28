@@ -99,6 +99,24 @@ def _visible_inner_tshirt_smoke_source_bytes() -> bytes:
     return buffer.getvalue()
 
 
+def _colored_inner_tshirt_smoke_source_bytes() -> bytes:
+    """Return a safe synthetic photo whose centered inner garment is dark blue."""
+
+    buffer = BytesIO()
+    image = Image.new("RGB", (600, 800), color=(35, 42, 48))
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((250, 60, 350, 170), fill=(198, 150, 120))
+    draw.rectangle((270, 165, 330, 230), fill=(198, 150, 120))
+    draw.polygon([(245, 245), (355, 245), (390, 640), (210, 640)], fill=(42, 70, 118))
+    draw.polygon([(125, 220), (260, 205), (240, 650), (80, 640)], fill=(30, 126, 70))
+    draw.polygon([(475, 220), (340, 205), (360, 650), (520, 640)], fill=(30, 126, 70))
+    draw.ellipse((145, 410, 240, 530), fill=(198, 150, 120))
+    draw.ellipse((360, 520, 485, 640), fill=(198, 150, 120))
+    draw.rectangle((340, 390, 385, 520), fill=(18, 18, 20))
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
 def _mask_bytes(size: tuple[int, int] = (300, 300), box: tuple[int, int, int, int] = (75, 75, 225, 225)) -> bytes:
     buffer = BytesIO()
     mask = Image.new("RGBA", size, color=(0, 0, 0, 255))
@@ -492,14 +510,20 @@ def test_user_photo_generation_visible_inner_tshirt_preset_uses_narrow_mask_and_
     assert 3.0 <= coverage <= 20.0
 
 
+@pytest.mark.parametrize(
+    "source_factory",
+    [_visible_inner_tshirt_smoke_source_bytes, _colored_inner_tshirt_smoke_source_bytes],
+    ids=["light-inner-garment", "colored-inner-garment"],
+)
 def test_user_photo_generation_local_texture_transfer_completes_without_provider(
     client: TestClient,
     monkeypatch,
+    source_factory,
 ) -> None:
     from app.api.routes import generations as generation_routes
 
     fabric_id = _create_fabric()
-    source_bytes = _visible_inner_tshirt_smoke_source_bytes()
+    source_bytes = source_factory()
     provider_called = False
     monkeypatch.setenv("TRYON_PROVIDER_STRATEGY", "local_texture_transfer")
     monkeypatch.setenv("TRYON_DEBUG_BUNDLE_ENABLED", "true")
