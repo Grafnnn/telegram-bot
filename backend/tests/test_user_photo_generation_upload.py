@@ -117,6 +117,26 @@ def _colored_inner_tshirt_smoke_source_bytes() -> bytes:
     return buffer.getvalue()
 
 
+def _occluded_off_center_tshirt_smoke_source_bytes() -> bytes:
+    """Return a synthetic mirror selfie with an off-center shirt behind a phone and hand."""
+
+    buffer = BytesIO()
+    image = Image.new("RGB", (600, 800), color=(224, 218, 188))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 730, 599, 799), fill=(25, 27, 30))
+    draw.polygon([(170, 85), (325, 85), (345, 735), (178, 735)], fill=(232, 231, 224))
+    draw.polygon([(40, 70), (195, 65), (175, 735), (25, 700)], fill=(72, 91, 69))
+    draw.polygon([(310, 65), (575, 95), (540, 710), (340, 735)], fill=(72, 91, 69))
+    draw.rectangle((190, 15, 315, 270), fill=(18, 18, 20))
+    draw.polygon(
+        [(245, 145), (510, 195), (545, 300), (435, 350), (230, 250)],
+        fill=(188, 138, 108),
+    )
+    draw.ellipse((420, 215, 555, 355), fill=(188, 138, 108))
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
 def _mask_bytes(size: tuple[int, int] = (300, 300), box: tuple[int, int, int, int] = (75, 75, 225, 225)) -> bytes:
     buffer = BytesIO()
     mask = Image.new("RGBA", size, color=(0, 0, 0, 255))
@@ -512,8 +532,12 @@ def test_user_photo_generation_visible_inner_tshirt_preset_uses_narrow_mask_and_
 
 @pytest.mark.parametrize(
     "source_factory",
-    [_visible_inner_tshirt_smoke_source_bytes, _colored_inner_tshirt_smoke_source_bytes],
-    ids=["light-inner-garment", "colored-inner-garment"],
+    [
+        _visible_inner_tshirt_smoke_source_bytes,
+        _colored_inner_tshirt_smoke_source_bytes,
+        _occluded_off_center_tshirt_smoke_source_bytes,
+    ],
+    ids=["light-inner-garment", "colored-inner-garment", "occluded-off-center-light-garment"],
 )
 def test_user_photo_generation_local_texture_transfer_completes_without_provider(
     client: TestClient,

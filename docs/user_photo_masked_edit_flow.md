@@ -35,10 +35,15 @@ The edit mask uses the OpenAI image-edit convention used by the backend:
 If the backend cannot prepare a usable mask, generation fails closed before the
 provider call.
 
-The default Telegram preset is intentionally narrow: it targets a visible light
-inner T-shirt under an open shirt/overshirt and protects saturated overshirts,
-skin, phone, face, hands, and background. The older central upper-garment preset
-is retained only for backward-compatible callbacks/tests.
+The default Telegram preset targets a visible inner T-shirt under an open
+shirt/overshirt while protecting the outer garment, skin, phone, face, hands,
+and background. On normal-size photos, light neutral fabric is selected as one
+lower-torso-connected component inside a bounded trapezoid, allowing an
+off-center shirt to extend to its visible hem without turning the edit area into
+a rectangle. A narrower center-connected color fallback handles non-neutral
+inner garments. Low-confidence and uniform-scene inputs remain fail-closed. The
+older central upper-garment preset is retained only for backward-compatible
+callbacks/tests.
 
 ## Provider Strategy
 
