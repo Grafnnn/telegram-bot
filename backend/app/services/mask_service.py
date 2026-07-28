@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
+from statistics import median
 from uuid import uuid4
 
 from fastapi import HTTPException, UploadFile, status
@@ -27,6 +28,19 @@ GENERATED_MASK_LEFT_RATIO = 0.34
 GENERATED_MASK_TOP_RATIO = 0.36
 GENERATED_MASK_RIGHT_RATIO = 0.66
 GENERATED_MASK_BOTTOM_RATIO = 0.68
+ADAPTIVE_INNER_GARMENT_MIN_DIMENSION = 320
+ADAPTIVE_INNER_GARMENT_SEED_LEFT_RATIO = 0.46
+ADAPTIVE_INNER_GARMENT_SEED_RIGHT_RATIO = 0.54
+ADAPTIVE_INNER_GARMENT_SEED_TOP_RATIO = 0.43
+ADAPTIVE_INNER_GARMENT_SEED_BOTTOM_RATIO = 0.50
+ADAPTIVE_INNER_GARMENT_MAX_LUMA_DISTANCE = 72
+ADAPTIVE_INNER_GARMENT_MAX_CHROMA_DISTANCE = 28
+ADAPTIVE_INNER_GARMENT_MAX_SEED_LUMA_DEVIATION = 42
+ADAPTIVE_INNER_GARMENT_MAX_SEED_CHROMA_DEVIATION = 22
+ADAPTIVE_INNER_GARMENT_DARK_NEUTRAL_LUMA = 55
+ADAPTIVE_INNER_GARMENT_DARK_NEUTRAL_CHROMA = 12
+ADAPTIVE_INNER_GARMENT_MAX_ALLOWED_FILL_RATIO = 0.85
+ADAPTIVE_INNER_GARMENT_MIN_PRIMARY_SEED_EDITABLE_RATIO = 0.25
 ALLOWED_MASK_MODES = {"off", "provided", "mock", "provider"}
 STRICT_MASK_REQUIRED_MESSAGE = "Для точной примерки нужна маска области одежды."
 MASK_PROVIDER_NOT_CONFIGURED_MESSAGE = "Clothing mask provider is not configured yet."
@@ -235,14 +249,152 @@ def _central_upper_garment_mask(base_image_path: Path) -> Image.Image:
     return mask
 
 
-def _visible_inner_tshirt_mask(base_image_path: Path) -> Image.Image:
-    """Create a conservative mask for a light inner T-shirt under an open overshirt.
+def _visible_inner_tshirt_allowed_region(size: tuple[int, int]) -> Image.Image:
+    """Return the narrow torso region in which the inner garment may be edited."""
 
-    This deterministic preset is intentionally narrow. It targets a common
-    mirror-selfie case where a light inner garment is visible in the center and
-    a darker/colorful overshirt, hands, phone, face, and background must stay
-    protected. Low-confidence photos fail later through normal mask coverage
-    validation instead of falling back to a broad rectangle.
+    width, height = size
+    allowed = Image.new("L", size, color=0)
+    draw = ImageDraw.Draw(allowed)
+    left = int(width * 0.30)
+    right = int(width * 0.70)
+    top = int(height * 0.34)
+    bottom = int(height * 0.74)
+    center_x = width / 2
+    half_width = max(1, (right - left) / 2)
+
+    for y in range(top, bottom):
+        y_progress = (y - top) / max(1, bottom - top)
+        # A narrow hourglass avoids arms and open overshirt panels.
+        allowed_half_ratio = 0.42 + 0.26 * min(1.0, y_progress * 1.4)
+        allowed_half_width = int(half_width * allowed_half_ratio)
+        draw.line(
+            (
+                max(0, int(center_x) - allowed_half_width),
+                y,
+                min(width - 1, int(center_x) + allowed_half_width),
+                y,
+            ),
+            fill=255,
+        )
+    return allowed
+
+
+def _editable_coverage_percent(alpha: Image.Image) -> float:
+    total_pixels = alpha.width * alpha.height
+    if total_pixels <= 0:
+        return 0.0
+    editable_pixels = sum(alpha.histogram()[:EDITABLE_ALPHA_THRESHOLD])
+    return editable_pixels / total_pixels * 100
+
+
+def _center_seed_editable_ratio(alpha: Image.Image) -> float:
+    width, height = alpha.size
+    seed_box = (
+        int(width * ADAPTIVE_INNER_GARMENT_SEED_LEFT_RATIO),
+        int(height * ADAPTIVE_INNER_GARMENT_SEED_TOP_RATIO),
+        max(1, int(width * ADAPTIVE_INNER_GARMENT_SEED_RIGHT_RATIO)),
+        max(1, int(height * ADAPTIVE_INNER_GARMENT_SEED_BOTTOM_RATIO)),
+    )
+    seed_alpha = alpha.crop(seed_box)
+    total_pixels = seed_alpha.width * seed_alpha.height
+    if total_pixels <= 0:
+        return 0.0
+    editable_pixels = sum(seed_alpha.histogram()[:EDITABLE_ALPHA_THRESHOLD])
+    return editable_pixels / total_pixels
+
+
+def _adaptive_visible_inner_tshirt_alpha(rgb: Image.Image, allowed: Image.Image) -> Image.Image | None:
+    """Segment a center-connected colored inner garment without broadening the ROI."""
+
+    width, height = rgb.size
+    if min(width, height) < ADAPTIVE_INNER_GARMENT_MIN_DIMENSION:
+        return None
+
+    seed_left = int(width * ADAPTIVE_INNER_GARMENT_SEED_LEFT_RATIO)
+    seed_right = max(seed_left + 1, int(width * ADAPTIVE_INNER_GARMENT_SEED_RIGHT_RATIO))
+    seed_top = int(height * ADAPTIVE_INNER_GARMENT_SEED_TOP_RATIO)
+    seed_bottom = max(seed_top + 1, int(height * ADAPTIVE_INNER_GARMENT_SEED_BOTTOM_RATIO))
+    ycbcr = rgb.convert("YCbCr")
+    ycbcr_pixels = ycbcr.load()
+    allowed_pixels = allowed.load()
+    seed_samples = [
+        ycbcr_pixels[x, y]
+        for y in range(seed_top, min(height, seed_bottom))
+        for x in range(seed_left, min(width, seed_right))
+        if allowed_pixels[x, y] >= EDITABLE_ALPHA_THRESHOLD
+    ]
+    if not seed_samples:
+        return None
+
+    seed_luma = int(median(sample[0] for sample in seed_samples))
+    seed_cb = int(median(sample[1] for sample in seed_samples))
+    seed_cr = int(median(sample[2] for sample in seed_samples))
+    seed_chroma_strength = ((seed_cb - 128) ** 2 + (seed_cr - 128) ** 2) ** 0.5
+    luma_deviation = median(abs(sample[0] - seed_luma) for sample in seed_samples)
+    chroma_deviation = median(
+        ((sample[1] - seed_cb) ** 2 + (sample[2] - seed_cr) ** 2) ** 0.5 for sample in seed_samples
+    )
+    if (
+        luma_deviation > ADAPTIVE_INNER_GARMENT_MAX_SEED_LUMA_DEVIATION
+        or chroma_deviation > ADAPTIVE_INNER_GARMENT_MAX_SEED_CHROMA_DEVIATION
+        or (
+            seed_luma < ADAPTIVE_INNER_GARMENT_DARK_NEUTRAL_LUMA
+            and seed_chroma_strength < ADAPTIVE_INNER_GARMENT_DARK_NEUTRAL_CHROMA
+        )
+    ):
+        return None
+
+    candidate = Image.new("L", (width, height), color=0)
+    candidate_pixels = candidate.load()
+    allowed_bbox = allowed.getbbox()
+    if allowed_bbox is None:
+        return None
+    left, top, right, bottom = allowed_bbox
+    max_chroma_distance_squared = ADAPTIVE_INNER_GARMENT_MAX_CHROMA_DISTANCE**2
+    for y in range(top, bottom):
+        for x in range(left, right):
+            if allowed_pixels[x, y] < EDITABLE_ALPHA_THRESHOLD:
+                continue
+            luma, cb, cr = ycbcr_pixels[x, y]
+            if abs(luma - seed_luma) > ADAPTIVE_INNER_GARMENT_MAX_LUMA_DISTANCE:
+                continue
+            if (cb - seed_cb) ** 2 + (cr - seed_cr) ** 2 > max_chroma_distance_squared:
+                continue
+            candidate_pixels[x, y] = 255
+
+    # Close only small texture/shadow gaps. Larger objects such as a phone remain protected.
+    candidate = candidate.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.MinFilter(5))
+    candidate = Image.composite(candidate, Image.new("L", (width, height), color=0), allowed)
+    candidate_pixels = candidate.load()
+    seed_point: tuple[int, int] | None = None
+    for y in range(seed_top, min(height, seed_bottom)):
+        for x in range(seed_left, min(width, seed_right)):
+            if candidate_pixels[x, y] >= EDITABLE_ALPHA_THRESHOLD:
+                seed_point = (x, y)
+                break
+        if seed_point is not None:
+            break
+    if seed_point is None:
+        return None
+
+    connected_fill = 128
+    ImageDraw.floodfill(candidate, seed_point, connected_fill)
+    alpha = candidate.point(lambda value: 0 if value == connected_fill else 255, mode="L")
+    editable_pixels = sum(alpha.histogram()[:EDITABLE_ALPHA_THRESHOLD])
+    allowed_pixels_count = sum(allowed.histogram()[EDITABLE_ALPHA_THRESHOLD:])
+    allowed_fill_ratio = editable_pixels / allowed_pixels_count if allowed_pixels_count else 1.0
+    if allowed_fill_ratio > ADAPTIVE_INNER_GARMENT_MAX_ALLOWED_FILL_RATIO:
+        return None
+    return alpha
+
+
+def _visible_inner_tshirt_mask(base_image_path: Path) -> Image.Image:
+    """Create a conservative mask for an inner T-shirt under an open overshirt.
+
+    Light neutral garments use the original deterministic detector. A bounded
+    center-connected color fallback supports darker or colored garments while
+    keeping the overshirt, hands, phone, face, and background protected.
+    Low-confidence photos still fail normal coverage validation.
     """
 
     try:
@@ -257,20 +409,16 @@ def _visible_inner_tshirt_mask(base_image_path: Path) -> Image.Image:
 
     alpha = Image.new("L", (width, height), color=255)
     pixels = rgb.load()
-    left = int(width * 0.30)
-    right = int(width * 0.70)
-    top = int(height * 0.34)
-    bottom = int(height * 0.74)
-    center_x = width / 2
-    half_width = max(1, (right - left) / 2)
+    allowed = _visible_inner_tshirt_allowed_region((width, height))
+    allowed_pixels = allowed.load()
+    allowed_bbox = allowed.getbbox()
+    if allowed_bbox is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Preset clothing mask is not valid for editing.")
+    left, top, right, bottom = allowed_bbox
 
     for y in range(top, bottom):
-        y_progress = (y - top) / max(1, bottom - top)
-        # Slight hourglass shape: avoid arms/open overshirt at shoulders and lower sides.
-        allowed_half_ratio = 0.42 + 0.26 * min(1.0, y_progress * 1.4)
         for x in range(left, right):
-            normalized_x = abs(x - center_x) / half_width
-            if normalized_x > allowed_half_ratio:
+            if allowed_pixels[x, y] < EDITABLE_ALPHA_THRESHOLD:
                 continue
             red, green, blue = pixels[x, y]
             brightness = (red + green + blue) / 3
@@ -282,6 +430,20 @@ def _visible_inner_tshirt_mask(base_image_path: Path) -> Image.Image:
 
     # Expand tiny gaps inside the detected fabric, then restore a little edge softness.
     alpha = alpha.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MaxFilter(3))
+    alpha = Image.composite(alpha, Image.new("L", (width, height), color=255), allowed)
+    primary_seed_ratio = _center_seed_editable_ratio(alpha)
+    should_adapt = (
+        _editable_coverage_percent(alpha) < get_settings().user_photo_mask_min_coverage_percent
+        or primary_seed_ratio < ADAPTIVE_INNER_GARMENT_MIN_PRIMARY_SEED_EDITABLE_RATIO
+    )
+    adaptive_eligible = min(width, height) >= ADAPTIVE_INNER_GARMENT_MIN_DIMENSION
+    if should_adapt and adaptive_eligible:
+        adaptive_alpha = _adaptive_visible_inner_tshirt_alpha(rgb, allowed)
+        if adaptive_alpha is not None:
+            alpha = adaptive_alpha
+        elif primary_seed_ratio < ADAPTIVE_INNER_GARMENT_MIN_PRIMARY_SEED_EDITABLE_RATIO:
+            alpha = Image.new("L", (width, height), color=255)
+
     mask = Image.new("RGBA", (width, height), color=(0, 0, 0, 255))
     mask.putalpha(alpha)
     return mask
