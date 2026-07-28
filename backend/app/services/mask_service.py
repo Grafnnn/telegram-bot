@@ -41,6 +41,10 @@ ADAPTIVE_INNER_GARMENT_DARK_NEUTRAL_LUMA = 55
 ADAPTIVE_INNER_GARMENT_DARK_NEUTRAL_CHROMA = 12
 ADAPTIVE_INNER_GARMENT_MAX_ALLOWED_FILL_RATIO = 0.85
 ADAPTIVE_INNER_GARMENT_MIN_PRIMARY_SEED_EDITABLE_RATIO = 0.25
+LIGHT_INNER_GARMENT_SEED_LEFT_RATIO = 0.36
+LIGHT_INNER_GARMENT_SEED_RIGHT_RATIO = 0.56
+LIGHT_INNER_GARMENT_SEED_TOP_RATIO = 0.48
+LIGHT_INNER_GARMENT_SEED_BOTTOM_RATIO = 0.78
 ALLOWED_MASK_MODES = {"off", "provided", "mock", "provider"}
 STRICT_MASK_REQUIRED_MESSAGE = "Для точной примерки нужна маска области одежды."
 MASK_PROVIDER_NOT_CONFIGURED_MESSAGE = "Clothing mask provider is not configured yet."
@@ -279,6 +283,28 @@ def _visible_inner_tshirt_allowed_region(size: tuple[int, int]) -> Image.Image:
     return allowed
 
 
+def _visible_inner_tshirt_light_allowed_region(size: tuple[int, int]) -> Image.Image:
+    """Return a wider torso region for center-connected light garment pixels."""
+
+    width, height = size
+    allowed = Image.new("L", size, color=0)
+    top = int(height * 0.16)
+    bottom = int(height * 0.92)
+    center_x = width * 0.48
+    top_half_width = width * 0.20
+    bottom_half_width = width * 0.27
+    ImageDraw.Draw(allowed).polygon(
+        [
+            (int(center_x - top_half_width), top),
+            (int(center_x + top_half_width), top),
+            (int(center_x + bottom_half_width), bottom),
+            (int(center_x - bottom_half_width), bottom),
+        ],
+        fill=255,
+    )
+    return allowed
+
+
 def _editable_coverage_percent(alpha: Image.Image) -> float:
     total_pixels = alpha.width * alpha.height
     if total_pixels <= 0:
@@ -301,6 +327,37 @@ def _center_seed_editable_ratio(alpha: Image.Image) -> float:
         return 0.0
     editable_pixels = sum(seed_alpha.histogram()[:EDITABLE_ALPHA_THRESHOLD])
     return editable_pixels / total_pixels
+
+
+def _center_connected_light_alpha(candidate: Image.Image) -> Image.Image | None:
+    """Convert the light candidate nearest the lower torso center into edit alpha."""
+
+    width, height = candidate.size
+    seed_left = int(width * LIGHT_INNER_GARMENT_SEED_LEFT_RATIO)
+    seed_right = max(seed_left + 1, int(width * LIGHT_INNER_GARMENT_SEED_RIGHT_RATIO))
+    seed_top = int(height * LIGHT_INNER_GARMENT_SEED_TOP_RATIO)
+    seed_bottom = max(seed_top + 1, int(height * LIGHT_INNER_GARMENT_SEED_BOTTOM_RATIO))
+    target_x = int(width * 0.46)
+    target_y = int(height * 0.62)
+    pixels = candidate.load()
+    seed_points = (
+        (x, y)
+        for y in range(seed_top, min(height, seed_bottom))
+        for x in range(seed_left, min(width, seed_right))
+        if pixels[x, y] >= EDITABLE_ALPHA_THRESHOLD
+    )
+    seed_point = min(
+        seed_points,
+        key=lambda point: (point[0] - target_x) ** 2 + (point[1] - target_y) ** 2,
+        default=None,
+    )
+    if seed_point is None:
+        return None
+
+    connected = candidate.copy()
+    connected_fill = 128
+    ImageDraw.floodfill(connected, seed_point, connected_fill)
+    return connected.point(lambda value: 0 if value == connected_fill else 255, mode="L")
 
 
 def _adaptive_visible_inner_tshirt_alpha(rgb: Image.Image, allowed: Image.Image) -> Image.Image | None:
@@ -407,18 +464,24 @@ def _visible_inner_tshirt_mask(base_image_path: Path) -> Image.Image:
     if width < 160 or height < 160:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "User photo is too small for preset mask editing.")
 
-    alpha = Image.new("L", (width, height), color=255)
     pixels = rgb.load()
-    allowed = _visible_inner_tshirt_allowed_region((width, height))
-    allowed_pixels = allowed.load()
-    allowed_bbox = allowed.getbbox()
-    if allowed_bbox is None:
+    adaptive_allowed = _visible_inner_tshirt_allowed_region((width, height))
+    light_allowed = (
+        _visible_inner_tshirt_light_allowed_region((width, height))
+        if min(width, height) >= ADAPTIVE_INNER_GARMENT_MIN_DIMENSION
+        else adaptive_allowed
+    )
+    light_allowed_pixels = light_allowed.load()
+    light_allowed_bbox = light_allowed.getbbox()
+    if light_allowed_bbox is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Preset clothing mask is not valid for editing.")
-    left, top, right, bottom = allowed_bbox
+    left, top, right, bottom = light_allowed_bbox
 
+    light_candidate = Image.new("L", (width, height), color=0)
+    light_candidate_pixels = light_candidate.load()
     for y in range(top, bottom):
         for x in range(left, right):
-            if allowed_pixels[x, y] < EDITABLE_ALPHA_THRESHOLD:
+            if light_allowed_pixels[x, y] < EDITABLE_ALPHA_THRESHOLD:
                 continue
             red, green, blue = pixels[x, y]
             brightness = (red + green + blue) / 3
@@ -426,11 +489,19 @@ def _visible_inner_tshirt_mask(base_image_path: Path) -> Image.Image:
             # Target light/neutral fabric. This deliberately excludes saturated green/blue overshirts,
             # skin, dark phones, and most backgrounds.
             if brightness >= 138 and chroma <= 78 and red >= 120 and green >= 120 and blue >= 112:
-                alpha.putpixel((x, y), 0)
+                light_candidate_pixels[x, y] = 255
 
-    # Expand tiny gaps inside the detected fabric, then restore a little edge softness.
-    alpha = alpha.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MaxFilter(3))
-    alpha = Image.composite(alpha, Image.new("L", (width, height), color=255), allowed)
+    # Close small texture/shadow gaps, then keep only the center-connected garment component.
+    light_candidate = light_candidate.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.MinFilter(5))
+    light_candidate = Image.composite(
+        light_candidate,
+        Image.new("L", (width, height), color=0),
+        light_allowed,
+    )
+    alpha = _center_connected_light_alpha(light_candidate)
+    if alpha is None:
+        alpha = Image.new("L", (width, height), color=255)
+
     primary_seed_ratio = _center_seed_editable_ratio(alpha)
     should_adapt = (
         _editable_coverage_percent(alpha) < get_settings().user_photo_mask_min_coverage_percent
@@ -438,7 +509,7 @@ def _visible_inner_tshirt_mask(base_image_path: Path) -> Image.Image:
     )
     adaptive_eligible = min(width, height) >= ADAPTIVE_INNER_GARMENT_MIN_DIMENSION
     if should_adapt and adaptive_eligible:
-        adaptive_alpha = _adaptive_visible_inner_tshirt_alpha(rgb, allowed)
+        adaptive_alpha = _adaptive_visible_inner_tshirt_alpha(rgb, adaptive_allowed)
         if adaptive_alpha is not None:
             alpha = adaptive_alpha
         elif primary_seed_ratio < ADAPTIVE_INNER_GARMENT_MIN_PRIMARY_SEED_EDITABLE_RATIO:

@@ -75,6 +75,26 @@ def _write_colored_inner_garment_photo(upload_root: Path) -> Path:
     return path
 
 
+def _write_occluded_off_center_light_garment_photo(upload_root: Path) -> Path:
+    """Create a synthetic mirror selfie with a phone and hand over an off-center T-shirt."""
+
+    path = upload_root / "user-photos" / "occluded-off-center-light-garment.png"
+    image = Image.new("RGB", (600, 800), color=(224, 218, 188))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 730, 599, 799), fill=(25, 27, 30))
+    draw.polygon([(170, 85), (325, 85), (345, 735), (178, 735)], fill=(232, 231, 224))
+    draw.polygon([(40, 70), (195, 65), (175, 735), (25, 700)], fill=(72, 91, 69))
+    draw.polygon([(310, 65), (575, 95), (540, 710), (340, 735)], fill=(72, 91, 69))
+    draw.rectangle((190, 15, 315, 270), fill=(18, 18, 20))
+    draw.polygon(
+        [(245, 145), (510, 195), (545, 300), (435, 350), (230, 250)],
+        fill=(188, 138, 108),
+    )
+    draw.ellipse((420, 215, 555, 355), fill=(188, 138, 108))
+    image.save(path, format="PNG")
+    return path
+
+
 def _mask_bytes(size: tuple[int, int] = (300, 300), box: tuple[int, int, int, int] = (75, 75, 225, 225)) -> bytes:
     mask = Image.new("RGBA", size, color=(0, 0, 0, 255))
     ImageDraw.Draw(mask).rectangle(box, fill=(0, 0, 0, 0))
@@ -207,6 +227,27 @@ def test_visible_inner_tshirt_preset_adapts_to_colored_garment_and_protects_scen
         assert alpha.getpixel((220, 470)) >= 128  # hand
         assert alpha.getpixel((355, 450)) >= 128  # phone
         assert alpha.getpixel((50, 50)) >= 128  # background
+
+
+def test_visible_inner_tshirt_preset_tracks_occluded_off_center_light_garment_to_hem(
+    upload_root: Path,
+) -> None:
+    base = _write_occluded_off_center_light_garment_photo(upload_root)
+
+    result = prepare_user_photo_preset_mask(base, MASK_PRESET_VISIBLE_INNER_TSHIRT)
+
+    assert result.readiness.ready is True
+    assert result.readiness.coverage_percent is not None
+    assert 8.0 <= result.readiness.coverage_percent <= 20.0
+    with Image.open(result.mask_path) as mask_image:
+        alpha = mask_image.convert("RGBA").getchannel("A")
+        assert alpha.getpixel((245, 620)) < 128  # lower off-center T-shirt
+        assert alpha.getpixel((205, 700)) < 128  # hem below the former narrow ROI
+        assert alpha.getpixel((250, 120)) >= 128  # phone
+        assert alpha.getpixel((390, 250)) >= 128  # hand
+        assert alpha.getpixel((120, 500)) >= 128  # left overshirt
+        assert alpha.getpixel((430, 500)) >= 128  # right overshirt
+        assert alpha.getpixel((570, 40)) >= 128  # background
 
 
 def test_visible_inner_tshirt_preset_rejects_uniform_colored_scene(upload_root: Path) -> None:
